@@ -83,6 +83,7 @@ use fv_grid_utils_mod,  only: g_sum
 
 use mpp_domains_mod, only:  mpp_get_data_domain, mpp_get_compute_domain
 use gfdl_mp_mod,        only: gfdl_mp_init, gfdl_mp_end
+use gfdl_mp_v2_mod,     only: gfdl_mp_v2_init, gfdl_mp_v2_end
 use sa_tke_edmf_mod,    only: sa_tke_edmf_init
 use sa_tke_edmf_new_mod,only: sa_tke_edmf_new_init
 use sa_sas_mod,         only: sa_sas_init
@@ -302,6 +303,8 @@ contains
    allocate(pref(npz+1,2), dum1d(npz+1))
 
    call gfdl_mp_init(input_nml_file, stdlog(), Atm(mygrid)%flagstruct%hydrostatic)
+   call gfdl_mp_v2_init (input_nml_file, stdlog(), Atm(mygrid)%flagstruct%phys_hydrostatic, &
+                         Atm(mygrid)%flagstruct%do_inline_mp)
    if (Atm(mygrid)%flagstruct%do_inline_pbl) then
      if (Atm(mygrid)%flagstruct%inline_pbl_flag .eq. 1) call sa_tke_edmf_init(input_nml_file, stdlog())
      if (Atm(mygrid)%flagstruct%inline_pbl_flag .eq. 2) call sa_tke_edmf_new_init(input_nml_file, stdlog())
@@ -640,6 +643,7 @@ contains
    endif
 
    call gfdl_mp_end ( )
+   call gfdl_mp_v2_end ( )
 
    if (first_diag) then
       call timing_on('FV_DIAG')

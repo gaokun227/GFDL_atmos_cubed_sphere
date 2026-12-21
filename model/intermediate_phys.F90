@@ -39,8 +39,11 @@ module intermediate_phys_mod
     use mpp_domains_mod, only: domain2d, mpp_update_domains
     use tracer_manager_mod, only: get_tracer_index, get_tracer_names
     use field_manager_mod, only: model_atmos
+    use mpp_mod, only: mpp_error, FATAL
     use gfdl_mp_mod, only: gfdl_mp_driver, fast_sat_adj, c_liq, c_ice, cv_air, &
                            cv_vap, hlv, hlf, mtetw, tice
+    use gfdl_mp_v2_mod, only: gfdl_mp_v2_driver, do_gfdl_mp_v2, phys_hydrostatic_v2
+    use fast_sat_adj_v2_mod, only: fast_sat_adj_v2, fast_sat_adj_v2_init
     use sa_tke_edmf_mod, only: sa_tke_edmf_sfc, sa_tke_edmf_pbl
     use sa_tke_edmf_new_mod, only: sa_tke_edmf_new_sfc, sa_tke_edmf_new_pbl
     use sa_sas_mod, only: sa_sas_deep, sa_sas_shal
@@ -162,6 +165,14 @@ subroutine intermediate_phys (is, ie, js, je, isd, ied, jsd, jed, km, npx, npy, 
     real (kind = r8), dimension (is:ie) :: te_b_beg, te_b_end, tw_b_beg, tw_b_end, dte, te_loss
 
     real (kind = r8), dimension (is:ie, 1:km) :: te_beg, te_end, tw_beg, tw_end, te8, dte8
+
+    ! GFDL MP V2 work variables
+    logical :: use_v2, phys_hydro_v2, consv_v2
+    integer :: ng_v2, kc_v2, kk_v2
+    real, dimension (is:ie) :: cond_v2, dep_v2, evap_v2, sub_v2
+    real, dimension (is:ie, js:je) :: dz_v2, dpln_v2, dtdt_v2
+    real, dimension (isd:ied, jsd:jed) :: qnl_v2, qni_v2
+    real, allocatable, dimension (:,:,:) :: pe_v2
     
     character (len = 32) :: tracer_units, tracer_name
 
@@ -220,8 +231,103 @@ subroutine intermediate_phys (is, ie, js, je, isd, ied, jsd, jed, km, npx, npy, 
     ! Fast Saturation Adjustment >>>
     !-----------------------------------------------------------------------
 
+    use_v2 = do_gfdl_mp_v2
+    phys_hydro_v2 = phys_hydrostatic_v2
+
     ! Note: pt at this stage is T_v
-    if ((do_adiabatic_init .or. (.not. do_inline_mp) .or. do_sat_adj) .and. nwat .eq. 6) then
+    if (use_v2 .and. (do_adiabatic_init .or. do_sat_adj) .and. nwat .eq. 6) then
+
+        ! -----------------------------------------------------------------------
+        ! GFDL MP V2 fast saturation adjustment (as in shield2022 fv_mapz)
+        ! -----------------------------------------------------------------------
+
+        if (cld_amt .le. 0) call mpp_error (FATAL, 'intermediate_phys: cld_amt must be defined in &
+            &field_table to use do_adiabatic_init or do_sat_adj with do_gfdl_mp_v2')
+
+        call fast_sat_adj_v2_init
+
+        ng_v2 = is - isd
+        consv_v2 = (.not. do_adiabatic_init) .and. (consv .gt. consv_min)
+
+        allocate (pe_v2 (is:ie, js:je, km+1))
+        do j = js, je
+            pe_v2 (is:ie, j, 1) = ptop
+            do k = 2, km + 1
+                pe_v2 (is:ie, j, k) = pe_v2 (is:ie, j, k-1) + delp (is:ie, j, k-1)
+            enddo
+        enddo
+
+!$OMP parallel do default (none) shared (is, ie, js, je, isd, jsd, kmp, km, ng_v2, te, &
+!$OMP                                    delp, hydrostatic, hs, pt, delz, rainwat, liq_wat, &
+!$OMP                                    ice_wat, snowwat, graupel, q_con, cappa, sphum, pkz, &
+!$OMP                                    last_step, gridstruct, q, mdt, cld_amt, rrg, akap, &
+!$OMP                                    consv_v2, pe_v2, thermostruct) &
+!$OMP                           private (i, j, dz_v2, dpln_v2, dtdt_v2, qnl_v2, qni_v2, &
+!$OMP                                    kc_v2, kk_v2)
+        do k = kmp, km
+            do j = js, je
+                do i = is, ie
+                    dpln_v2 (i, j) = log (pe_v2 (i, j, k+1)) - log (pe_v2 (i, j, k))
+                    dtdt_v2 (i, j) = 0.0
+                    if (.not. hydrostatic) then
+                        dz_v2 (i, j) = delz (i, j, k)
+                    else
+                        dz_v2 (i, j) = 0.0
+                    endif
+                enddo
+            enddo
+            qnl_v2 = 0.0
+            qni_v2 = 0.0
+            if (thermostruct%use_cond) then
+                kc_v2 = k
+            else
+                kc_v2 = 1
+            endif
+            if (thermostruct%moist_kappa) then
+                kk_v2 = k
+            else
+                kk_v2 = 1
+            endif
+            call fast_sat_adj_v2 (abs (mdt), is, ie, js, je, ng_v2, hydrostatic, consv_v2, &
+                     te (isd, jsd, k), q (isd, jsd, k, sphum), q (isd, jsd, k, liq_wat), &
+                     q (isd, jsd, k, ice_wat), q (isd, jsd, k, rainwat), &
+                     q (isd, jsd, k, snowwat), q (isd, jsd, k, graupel), q (isd, jsd, k, cld_amt), &
+                     qnl_v2, qni_v2, hs, dpln_v2, dz_v2, pt (isd, jsd, k), delp (isd, jsd, k), &
+                     q_con (isd:, jsd:, kc_v2), cappa (isd:, jsd:, kk_v2), &
+                     sqrt (gridstruct%area_64 (is:ie, js:je)), dtdt_v2, .false., last_step, &
+                     thermostruct%use_cond, thermostruct%moist_kappa)
+            if (.not. hydrostatic) then
+                do j = js, je
+                    do i = is, ie
+                        if (thermostruct%moist_kappa) then
+                            pkz (i, j, k) = exp (cappa (i, j, k) * log (rrg * delp (i, j, k) / &
+                                delz (i, j, k) * pt (i, j, k)))
+                        else
+                            pkz (i, j, k) = exp (akap * log (rrg * delp (i, j, k) / &
+                                delz (i, j, k) * pt (i, j, k)))
+                        endif
+                    enddo
+                enddo
+            endif
+        enddo
+
+        deallocate (pe_v2)
+
+        if (consv_v2) then
+!$OMP parallel do default (none) shared (is, ie, js, je, km, kmp, te, te0_2d) private (i, k)
+            do j = js, je
+                do i = is, ie
+                    do k = kmp, km
+                        te0_2d (i, j) = te0_2d (i, j) + te (i, j, k)
+                    enddo
+                enddo
+            enddo
+        endif
+
+    endif
+
+    ! Note: pt at this stage is T_v
+    if ((.not. use_v2) .and. (do_adiabatic_init .or. (.not. do_inline_mp) .or. do_sat_adj) .and. nwat .eq. 6) then
 
         allocate (dz (is:ie, kmp:km))
 
@@ -2013,10 +2119,12 @@ subroutine intermediate_phys (is, ie, js, je, isd, ied, jsd, jed, km, npx, npy, 
 !$OMP                                    gridstruct, q, mdt, cld_amt, cappa, rrg, akap, &
 !$OMP                                    ccn_cm3, cin_cm3, inline_mp, do_inline_mp, consv_checker, &
 !$OMP                                    u_dt, v_dt, aerosol, adj_mass_vmr, conv_vmr_mmr, nq, &
-!$OMP                                    te_err, tw_err, k_con, k_cappa, thermostruct) &
+!$OMP                                    te_err, tw_err, k_con, k_cappa, thermostruct, &
+!$OMP                                    use_v2, phys_hydro_v2) &
 !$OMP                           private (q2, q3, gsize, dz, wa, pe, peln, adj_vmr, qliq, qsol, &
 !$OMP                                    tz, wz, dte, te_beg, tw_beg, te_b_beg, tw_b_beg, &
-!$OMP                                    te_end, tw_end, te_b_end, tw_b_end, te_loss)
+!$OMP                                    te_end, tw_end, te_b_end, tw_b_end, te_loss, &
+!$OMP                                    cond_v2, dep_v2, evap_v2, sub_v2)
 
         do j = js, je
 
@@ -2121,32 +2229,67 @@ subroutine intermediate_phys (is, ie, js, je, isd, ied, jsd, jed, km, npx, npy, 
             endif
 
             ! GFDL cloud microphysics main program
-            call gfdl_mp_driver (q (is:ie, j, kmp:km, sphum), q (is:ie, j, kmp:km, liq_wat), &
-                     q (is:ie, j, kmp:km, rainwat), q (is:ie, j, kmp:km, ice_wat), &
-                     q (is:ie, j, kmp:km, snowwat), q (is:ie, j, kmp:km, graupel), &
-                     q (is:ie, j, kmp:km, cld_amt), q2 (is:ie, kmp:km), &
-                     q3 (is:ie, kmp:km), pt (is:ie, j, kmp:km), wa (is:ie, kmp:km), &
-                     ua (is:ie, j, kmp:km), va (is:ie, j, kmp:km), dz (is:ie, kmp:km), &
-                     delp (is:ie, j, kmp:km), gsize, abs (mdt), hs (is:ie, j), &
-                     inline_mp%prew (is:ie, j), inline_mp%prer (is:ie, j), &
-                     inline_mp%prei (is:ie, j), inline_mp%pres (is:ie, j), &
-                     inline_mp%preg (is:ie, j), hydrostatic, is, ie, kmp, km, &
-                     q_con (is:ie, j, k_con:), cappa (is:ie, j, k_cappa:), &
-                     consv .gt. consv_min, adj_vmr (is:ie, kmp:km), te (is:ie, j, kmp:km), dte (is:ie), &
-                     inline_mp%prefluxw(is:ie, j, kmp:km), &
-                     inline_mp%prefluxr(is:ie, j, kmp:km), inline_mp%prefluxi(is:ie, j, kmp:km), &
-                     inline_mp%prefluxs(is:ie, j, kmp:km), inline_mp%prefluxg(is:ie, j, kmp:km), &
-                     inline_mp%mppcw (is:ie, j), inline_mp%mppew (is:ie, j), inline_mp%mppe1 (is:ie, j), &
-                     inline_mp%mpper (is:ie, j), inline_mp%mppdi (is:ie, j), inline_mp%mppd1 (is:ie, j), &
-                     inline_mp%mppds (is:ie, j), inline_mp%mppdg (is:ie, j), inline_mp%mppsi (is:ie, j), &
-                     inline_mp%mpps1 (is:ie, j), inline_mp%mppss (is:ie, j), inline_mp%mppsg (is:ie, j), &
-                     inline_mp%mppfw (is:ie, j), inline_mp%mppfr (is:ie, j), inline_mp%mppmi (is:ie, j), &
-                     inline_mp%mppms (is:ie, j), inline_mp%mppmg (is:ie, j), inline_mp%mppm1 (is:ie, j), &
-                     inline_mp%mppm2 (is:ie, j), inline_mp%mppm3 (is:ie, j), inline_mp%mppar (is:ie, j), &
-                     inline_mp%mppas (is:ie, j), inline_mp%mppag (is:ie, j), inline_mp%mpprs (is:ie, j), &
-                     inline_mp%mpprg (is:ie, j), inline_mp%mppxr (is:ie, j), inline_mp%mppxs (is:ie, j), &
-                     inline_mp%mppxg (is:ie, j), last_step, do_inline_mp, &
-                     thermostruct%use_cond, thermostruct%moist_kappa)
+            if (use_v2) then
+
+                ! GFDL MP Version 2 (ported from shield2022)
+                ! V2 does not provide: vmr mass adjustment, sedimentation dissipation (dte),
+                ! cloud water precipitation (prew), precipitation fluxes, process rates (mpp*)
+                adj_vmr (is:ie, kmp:km) = 1.0
+                dte (is:ie) = 0.0
+                cond_v2 (is:ie) = 0.0
+                dep_v2 (is:ie) = 0.0
+                evap_v2 (is:ie) = 0.0
+                sub_v2 (is:ie) = 0.0
+                inline_mp%prefluxw (is:ie, j, kmp:km) = 0.0
+                inline_mp%prefluxr (is:ie, j, kmp:km) = 0.0
+                inline_mp%prefluxi (is:ie, j, kmp:km) = 0.0
+                inline_mp%prefluxs (is:ie, j, kmp:km) = 0.0
+                inline_mp%prefluxg (is:ie, j, kmp:km) = 0.0
+
+                call gfdl_mp_v2_driver (q (is:ie, j, kmp:km, sphum), q (is:ie, j, kmp:km, liq_wat), &
+                         q (is:ie, j, kmp:km, rainwat), q (is:ie, j, kmp:km, ice_wat), &
+                         q (is:ie, j, kmp:km, snowwat), q (is:ie, j, kmp:km, graupel), &
+                         q (is:ie, j, kmp:km, cld_amt), q2 (is:ie, kmp:km), q3 (is:ie, kmp:km), &
+                         pt (is:ie, j, kmp:km), wa (is:ie, kmp:km), ua (is:ie, j, kmp:km), &
+                         va (is:ie, j, kmp:km), dz (is:ie, kmp:km), delp (is:ie, j, kmp:km), &
+                         gsize, abs (mdt), hs (is:ie, j), inline_mp%prer (is:ie, j), &
+                         inline_mp%pres (is:ie, j), inline_mp%prei (is:ie, j), &
+                         inline_mp%preg (is:ie, j), hydrostatic, is, ie, kmp, km, &
+                         q_con (is:ie, j, k_con:), cappa (is:ie, j, k_cappa:), &
+                         consv .gt. consv_min, te (is:ie, j, kmp:km), cond_v2, dep_v2, &
+                         evap_v2, sub_v2, last_step, do_inline_mp, phys_hydro_v2, &
+                         thermostruct%use_cond, thermostruct%moist_kappa)
+
+            else
+
+                call gfdl_mp_driver (q (is:ie, j, kmp:km, sphum), q (is:ie, j, kmp:km, liq_wat), &
+                         q (is:ie, j, kmp:km, rainwat), q (is:ie, j, kmp:km, ice_wat), &
+                         q (is:ie, j, kmp:km, snowwat), q (is:ie, j, kmp:km, graupel), &
+                         q (is:ie, j, kmp:km, cld_amt), q2 (is:ie, kmp:km), &
+                         q3 (is:ie, kmp:km), pt (is:ie, j, kmp:km), wa (is:ie, kmp:km), &
+                         ua (is:ie, j, kmp:km), va (is:ie, j, kmp:km), dz (is:ie, kmp:km), &
+                         delp (is:ie, j, kmp:km), gsize, abs (mdt), hs (is:ie, j), &
+                         inline_mp%prew (is:ie, j), inline_mp%prer (is:ie, j), &
+                         inline_mp%prei (is:ie, j), inline_mp%pres (is:ie, j), &
+                         inline_mp%preg (is:ie, j), hydrostatic, is, ie, kmp, km, &
+                         q_con (is:ie, j, k_con:), cappa (is:ie, j, k_cappa:), &
+                         consv .gt. consv_min, adj_vmr (is:ie, kmp:km), te (is:ie, j, kmp:km), dte (is:ie), &
+                         inline_mp%prefluxw(is:ie, j, kmp:km), &
+                         inline_mp%prefluxr(is:ie, j, kmp:km), inline_mp%prefluxi(is:ie, j, kmp:km), &
+                         inline_mp%prefluxs(is:ie, j, kmp:km), inline_mp%prefluxg(is:ie, j, kmp:km), &
+                         inline_mp%mppcw (is:ie, j), inline_mp%mppew (is:ie, j), inline_mp%mppe1 (is:ie, j), &
+                         inline_mp%mpper (is:ie, j), inline_mp%mppdi (is:ie, j), inline_mp%mppd1 (is:ie, j), &
+                         inline_mp%mppds (is:ie, j), inline_mp%mppdg (is:ie, j), inline_mp%mppsi (is:ie, j), &
+                         inline_mp%mpps1 (is:ie, j), inline_mp%mppss (is:ie, j), inline_mp%mppsg (is:ie, j), &
+                         inline_mp%mppfw (is:ie, j), inline_mp%mppfr (is:ie, j), inline_mp%mppmi (is:ie, j), &
+                         inline_mp%mppms (is:ie, j), inline_mp%mppmg (is:ie, j), inline_mp%mppm1 (is:ie, j), &
+                         inline_mp%mppm2 (is:ie, j), inline_mp%mppm3 (is:ie, j), inline_mp%mppar (is:ie, j), &
+                         inline_mp%mppas (is:ie, j), inline_mp%mppag (is:ie, j), inline_mp%mpprs (is:ie, j), &
+                         inline_mp%mpprg (is:ie, j), inline_mp%mppxr (is:ie, j), inline_mp%mppxs (is:ie, j), &
+                         inline_mp%mppxg (is:ie, j), last_step, do_inline_mp, &
+                         thermostruct%use_cond, thermostruct%moist_kappa)
+
+            endif
 
             ! update non-microphyiscs tracers due to mass change
             if (adj_mass_vmr) then

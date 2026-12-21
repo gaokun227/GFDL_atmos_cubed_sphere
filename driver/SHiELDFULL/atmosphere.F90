@@ -90,6 +90,7 @@ use fv_grid_utils_mod,  only: g_sum
 
 use mpp_domains_mod, only:  mpp_get_data_domain, mpp_get_compute_domain
 use gfdl_mp_mod,        only: gfdl_mp_init, gfdl_mp_end
+use gfdl_mp_v2_mod,     only: gfdl_mp_v2_init, gfdl_mp_v2_end
 use diag_manager_mod,   only: send_data
 use external_aero_mod,  only: load_aero, read_aero, clean_aero
 use coarse_graining_mod, only: coarse_graining_init
@@ -333,6 +334,8 @@ contains
    allocate(pref(npz+1,2), dum1d(npz+1))
 
    call gfdl_mp_init(input_nml_file, stdlog(), Atm(mygrid)%flagstruct%hydrostatic)
+   call gfdl_mp_v2_init (input_nml_file, stdlog(), Atm(mygrid)%flagstruct%phys_hydrostatic, &
+                         Atm(mygrid)%flagstruct%do_inline_mp)
 
    call timing_on('FV_RESTART')
    call fv_restart(Atm(mygrid)%domain, Atm, dt_atmos, seconds, days, cold_start, &
@@ -668,6 +671,7 @@ if ( is_master() ) write(*,*) 'CALL atmos_global_diag_init'
    endif
 
    call gfdl_mp_end ( )
+   call gfdl_mp_v2_end ( )
 
    if (first_diag) then
       call timing_on('FV_DIAG')
