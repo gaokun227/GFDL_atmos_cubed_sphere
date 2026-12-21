@@ -53,6 +53,7 @@ use fv_restart_mod,     only: fv_restart
 use fv_dynamics_mod,    only: fv_dynamics
 use fv_nesting_mod,     only: twoway_nesting
 use gfdl_mp_mod,        only: gfdl_mp_init, gfdl_mp_end
+use gfdl_mp_v2_mod,     only: gfdl_mp_v2_init, gfdl_mp_v2_end
 use sa_tke_edmf_mod,    only: sa_tke_edmf_init
 use sa_tke_edmf_new_mod,only: sa_tke_edmf_new_init
 use sa_sas_mod,         only: sa_sas_init
@@ -170,6 +171,8 @@ contains
 
      if (.not. Atm(mygrid)%flagstruct%adiabatic) then
          call gfdl_mp_init (input_nml_file, stdlog(), Atm(mygrid)%flagstruct%hydrostatic)
+         call gfdl_mp_v2_init (input_nml_file, stdlog(), Atm(mygrid)%flagstruct%phys_hydrostatic, &
+                               Atm(mygrid)%flagstruct%do_inline_mp)
          if (Atm(mygrid)%flagstruct%do_inline_pbl) then
            if (Atm(mygrid)%flagstruct%inline_pbl_flag .eq. 1) call sa_tke_edmf_init(input_nml_file, stdlog())
            if (Atm(mygrid)%flagstruct%inline_pbl_flag .eq. 2) call sa_tke_edmf_new_init(input_nml_file, stdlog())
@@ -525,6 +528,7 @@ contains
     call get_time (fv_time, seconds,  days)
 
     if ( Atm(mygrid)%flagstruct%moist_phys .and. Atm(mygrid)%flagstruct%nwat==6 ) call gfdl_mp_end
+    if ( Atm(mygrid)%flagstruct%moist_phys .and. Atm(mygrid)%flagstruct%nwat==6 ) call gfdl_mp_v2_end
 
     call fv_end(Atm, mygrid)
     deallocate(Atm)
